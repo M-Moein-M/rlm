@@ -22,6 +22,81 @@ from rlm.environments.base_env import (
     validate_custom_tools,
 )
 
+# Stable process working directory, captured once at import (when the CWD is the
+# launch dir, e.g. the repo root). ``os.chdir`` is process-global, so under
+# threaded concurrency (several completions in one process) ``_temp_cwd`` must
+# restore to THIS rather than a per-call ``os.getcwd()`` snapshot — a snapshot
+# can be a sibling thread's temp dir, which is ``rmtree``'d on its cleanup,
+# leaving the process CWD dangling so every later ``os.getcwd()`` raises
+# FileNotFoundError.
+_STABLE_CWD = os.getcwd()
+
+
+def _safe_getcwd() -> str:
+    """``os.getcwd()`` that recovers if the process CWD was removed by a
+    concurrent cleanup, re-anchoring to the stable launch dir."""
+    try:
+        return os.getcwd()
+    except OSError:
+        try:
+            os.chdir(_STABLE_CWD)
+        except OSError:
+            pass
+        return _STABLE_CWD
+
+
+# Thread-safe stdout/stderr capture. The naive approach (swap the process-global
+# ``sys.stdout`` for the duration of exec) races across threads: concurrent
+# completions stomp each other's swap, cross-contaminating captured REPL output
+# and leaking the swap so the real stdout never comes back. Instead we install a
+# single dispatching proxy on ``sys.stdout``/``sys.stderr`` that routes each
+# write to the *current thread's* active capture buffer (if any) or the real
+# stream otherwise. Capture then only touches a ``threading.local``, never the
+# global stream — and the slow LM calls that run inside exec are not serialized.
+_capture_local = threading.local()
+_dispatch_installed = False
+_dispatch_lock = threading.Lock()
+
+
+class _DispatchStream:
+    """stdout/stderr stand-in: writes go to this thread's capture buffer when one
+    is active, else to the real underlying stream."""
+
+    def __init__(self, real, attr: str):
+        self._real = real
+        self._attr = attr  # "out" or "err"
+
+    def _target(self):
+        buf = getattr(_capture_local, self._attr, None)
+        return buf if buf is not None else self._real
+
+    def write(self, s):
+        return self._target().write(s)
+
+    def flush(self):
+        try:
+            self._target().flush()
+        except Exception:
+            pass
+
+    def __getattr__(self, name):
+        # Delegate everything else (encoding, fileno, isatty, ...) to the real
+        # stream so the proxy is transparent outside of write/flush.
+        return getattr(self._real, name)
+
+
+def _install_capture_dispatch() -> None:
+    """Install the dispatching proxies once (idempotent)."""
+    global _dispatch_installed
+    if _dispatch_installed:
+        return
+    with _dispatch_lock:
+        if _dispatch_installed:
+            return
+        sys.stdout = _DispatchStream(sys.stdout, "out")
+        sys.stderr = _DispatchStream(sys.stderr, "err")
+        _dispatch_installed = True
+
 
 class _AnswerDict(dict):
     """REPL-visible dict where ``answer["ready"] = True`` signals completion.
@@ -173,7 +248,7 @@ class LocalREPL(NonIsolatedEnv):
 
         self.lm_handler_address = lm_handler_address
         self.subcall_fn = subcall_fn  # Callback for recursive RLM calls (depth > 1 support)
-        self.original_cwd = os.getcwd()
+        self.original_cwd = _safe_getcwd()
         self.temp_dir = tempfile.mkdtemp(prefix=f"repl_env_{uuid.uuid4()}_")
         self._lock = threading.Lock()
         self._context_count: int = 0
@@ -491,25 +566,44 @@ class LocalREPL(NonIsolatedEnv):
 
     @contextmanager
     def _capture_output(self):
-        """Thread-safe context manager to capture stdout/stderr."""
-        with self._lock:
-            old_stdout, old_stderr = sys.stdout, sys.stderr
-            stdout_buf, stderr_buf = io.StringIO(), io.StringIO()
-            try:
-                sys.stdout, sys.stderr = stdout_buf, stderr_buf
-                yield stdout_buf, stderr_buf
-            finally:
-                sys.stdout, sys.stderr = old_stdout, old_stderr
+        """Capture this thread's stdout/stderr during exec without touching the
+        process-global streams (see _DispatchStream). Safe under concurrency and
+        re-entrant within a thread (saves/restores any outer capture buffers)."""
+        _install_capture_dispatch()
+        stdout_buf, stderr_buf = io.StringIO(), io.StringIO()
+        prev_out = getattr(_capture_local, "out", None)
+        prev_err = getattr(_capture_local, "err", None)
+        _capture_local.out = stdout_buf
+        _capture_local.err = stderr_buf
+        try:
+            yield stdout_buf, stderr_buf
+        finally:
+            _capture_local.out = prev_out
+            _capture_local.err = prev_err
 
     @contextmanager
     def _temp_cwd(self):
-        """Temporarily change to temp directory for execution."""
-        old_cwd = os.getcwd()
+        """Run code with the temp dir as CWD, then restore to the STABLE launch
+        dir (not a per-call ``os.getcwd()`` snapshot).
+
+        Restoring to a per-call snapshot is unsafe under threaded concurrency:
+        the snapshot can be a sibling thread's temp dir, which is removed on its
+        cleanup, leaving the process CWD dangling and crashing every later
+        ``os.getcwd()``. Always restoring to ``_STABLE_CWD`` keeps the at-rest
+        CWD valid for all threads. (Relative file paths in model code are not
+        thread-isolated under concurrency, but the benchmark does not rely on
+        that; context I/O uses absolute paths.)"""
         try:
             os.chdir(self.temp_dir)
+        except OSError:
+            pass
+        try:
             yield
         finally:
-            os.chdir(old_cwd)
+            try:
+                os.chdir(_STABLE_CWD)
+            except OSError:
+                pass
 
     def _restore_scaffold(self) -> None:
         """Restore scaffold names after execution so overwrites (e.g. context = 'x') don't persist."""
