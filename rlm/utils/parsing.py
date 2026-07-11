@@ -2,6 +2,7 @@
 Parsing utilities for RLM trjaectories.
 """
 
+import json
 import re
 
 from rlm.core.types import REPLResult, RLMIteration
@@ -22,45 +23,79 @@ def find_code_blocks(text: str) -> list[str]:
     return results
 
 
+def _truncate_result(result: REPLResult, max_character_length: int) -> str:
+    text = format_execution_result(result)
+    if len(text) > max_character_length:
+        text = text[:max_character_length] + f"... + [{len(text) - max_character_length} chars...]"
+    return text
+
+
 def format_iteration(
     iteration: RLMIteration, max_character_length: int = 20000
 ) -> list[dict[str, str]]:
     """
-    Format an RLM iteration (including all code blocks) to append to the message history for
-    the prompt of the LM in the next iteration. We also truncate code execution results
-    that exceed the max_character_length.
+    Format an RLM iteration into message-history entries for the next turn.
 
-    Each iteration produces exactly two messages in history: one assistant
-    turn containing the model's response (with any ```repl``` blocks
-    embedded), followed by a single user message that concatenates the
-    outputs of all executed code blocks in that turn. This keeps the
-    per-turn shape assistant-then-user even when the model emits several
-    blocks in one response, and avoids redundantly echoing the code
-    (which is already in the assistant message) back in the user reply.
-    Each block's output is still individually truncated at
-    ``max_character_length``.
+    Tool-call transport (default): the assistant message carries the model's
+    ``tool_calls`` verbatim, followed by one ``tool`` message per call whose
+    ``tool_call_id`` matches — the wire-faithful OpenAI shape. Every tool call
+    the model made gets a response (a ``repl`` call gets its execution output;
+    any other/unknown tool gets an error stub) so the next request is valid.
+
+    Legacy ```repl```-fence path (no ``tool_calls`` on the iteration, e.g. the
+    training env): falls back to the old assistant-then-user shape, with one
+    combined user message holding the concatenated REPL outputs.
 
     Args:
-        iteration: The iteration to format
-        max_character_length: Per-block cap on the formatted execution
-            result. Longer outputs are tail-trimmed.
+        iteration: The iteration to format.
+        max_character_length: Per-block cap on the formatted execution result.
 
     Returns:
-        A list of messages to add to the next prompt — always length 1
-        (just the assistant) when no code was run, or length 2 (assistant
-        + one combined user reply) otherwise.
+        The list of messages to append to the next prompt.
     """
-    messages = [{"role": "assistant", "content": iteration.response}]
+    tool_calls = iteration.tool_calls or []
 
+    if tool_calls:
+        assistant_msg: dict = {"role": "assistant", "content": iteration.response or None}
+        assistant_msg["tool_calls"] = [
+            {
+                "id": tc.id,
+                "type": "function",
+                "function": {
+                    # Re-serialize from the parsed args so the replayed arguments
+                    # are always valid JSON, even when the model's original string
+                    # had unescaped control chars (some servers 400 on those).
+                    # The server re-parses this field anyway, so exact byte
+                    # fidelity to the model's emission is unnecessary.
+                    "name": tc.name,
+                    "arguments": json.dumps(tc.arguments),
+                },
+            }
+            for tc in tool_calls
+        ]
+        messages: list[dict] = [assistant_msg]
+
+        # Map executed results back to their originating tool-call id.
+        result_by_id = {
+            cb.tool_call_id: _truncate_result(cb.result, max_character_length)
+            for cb in iteration.code_blocks
+        }
+        invalid_by_id = iteration.invalid_tool_results or {}
+        for tc in tool_calls:
+            content = result_by_id.get(tc.id)
+            if content is None:
+                content = invalid_by_id.get(
+                    tc.id, f"Error: tool '{tc.name}' is not available."
+                )
+            messages.append({"role": "tool", "tool_call_id": tc.id, "content": content})
+        return messages
+
+    # Legacy fence path: assistant text + one combined user reply.
+    messages = [{"role": "assistant", "content": iteration.response}]
     parts = []
     multi = len(iteration.code_blocks) > 1
     for i, code_block in enumerate(iteration.code_blocks):
-        result = format_execution_result(code_block.result)
-        if len(result) > max_character_length:
-            result = (
-                result[:max_character_length]
-                + f"... + [{len(result) - max_character_length} chars...]"
-            )
+        result = _truncate_result(code_block.result, max_character_length)
         header = f"REPL output (block {i + 1}):" if multi else "REPL output:"
         parts.append(f"{header}\n{result}")
 

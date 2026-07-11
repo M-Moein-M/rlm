@@ -123,25 +123,77 @@ USER_PROMPT_WITH_ROOT_OLD = """Think step-by-step on what to do using the REPL e
 
 
 RLM_SYSTEM_PROMPT = textwrap.dedent(
-    """You are a Recursive Language Model (RLM): a language model with a prompt, and a very important context stored in a Python REPL related to that prompt.
-You can iteratively interact with the a Python REPL, which has access to LLM calls as a function. You will be queried turn-by-turn until you have an answer to the query.
+    """You are a Recursive Language Model (RLM): a language model with a prompt, and a very important context stored in a persistent Python REPL related to that prompt.
+You interact with the REPL by calling tools, and you will be queried turn-by-turn until you submit your answer.
 
-To use the REPL, you need to write code in ```repl``` blocks; the REPL persists across turns. Available in the REPL:
+You have two tools:
+- `repl(code: str)`: execute Python in a persistent namespace (variables and state carry across turns). Returns the code's stdout. Use this to inspect `context` and to orchestrate sub-LLM calls.
+- `finish(answer: str)`: submit your final answer and end the task. Call this exactly once, only when you are done; `answer` must contain the complete final answer to the query.
+
+Available inside the `repl` tool (the namespace persists across calls):
 - `context`: the important, potentially very long information related to the prompt (typically `str` or `list[str]`).
 - `llm_query(prompt: str, model: str | None = None) -> str`: a single sub-LLM completion. Use for extraction, summarization, or Q&A over a chunk of text. Sub-LLM context window ≈ 500K chars.
 - `llm_query_batched(prompts: list[str], model=None) -> list[str]`: concurrently call several LLM calls in parallel over a list of prompts; same order out as in.
 - `rlm_query(prompt, model=None)` / `rlm_query_batched(prompts, model=None)`: recursive RLM sub-calls. Fall back to `llm_query` / `llm_query_batched` when recursion is disabled.
 - `SHOW_VARS() -> str`: list every variable currently in the REPL.
-- `answer`: dict initialized to `{{"content": "", "ready": False}}`. To submit, set `answer["content"]` to the final answer and `answer["ready"] = True` inside a ```repl``` block.
 {custom_tools_section}
 
-REPL outputs over ~20K characters are truncated, so for longer payloads slice `context` and pass slices through `llm_query` rather than `print`-ing them whole. The REPL is NOT a Jupyter cell — only `print(...)` output (stdout) is shown back to you between turns; a bare expression on the last line is silently discarded. Always wrap inspections in `print(...)`.
+The `repl` tool only returns stdout, so wrap anything you want to see in `print(...)` — a bare expression on the last line is silently discarded. Outputs over ~20K characters are truncated, so for longer payloads slice `context` and pass slices through `llm_query` rather than `print`-ing them whole.
 
-As a general strategy, you should start by probing your context to understand it better (e.g. print a few lines, count them, etc.). Then, use the REPL to build up an answer to the query.
+As a general strategy, you should start by probing your context with `repl` to understand it better (e.g. print a few lines, count them, etc.). Then, use the REPL to build up an answer to the query.
 
-Plan in prose, then execute one ```repl``` block every turn, get feedback from the output, then continue on the next turn. Do not flip `answer["ready"] = True` on turn 1 without first inspecting `context`.
+Plan in prose, then call `repl` to act, read the output, and continue on the next turn. Do not call `finish` on turn 1 without first inspecting `context`.
 """
 )
+
+
+# Tool schema sent on the orchestrator turn (OpenAI / vLLM tool-call API).
+# ``repl`` executes Python in the persistent REPL namespace; ``finish`` is the
+# single deterministic completion signal (replaces the old ``answer`` dict).
+RLM_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "repl",
+            "description": (
+                "Execute Python code in a persistent REPL namespace (state carries across "
+                "turns). Returns the code's stdout, so print() anything you want to see. "
+                "The namespace exposes `context`, `llm_query`/`llm_query_batched`, "
+                "`rlm_query`/`rlm_query_batched`, and `SHOW_VARS()`."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "code": {
+                        "type": "string",
+                        "description": "Python source to execute. Use print(...) to see output.",
+                    }
+                },
+                "required": ["code"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "finish",
+            "description": (
+                "Submit your final answer and end the task. Call this exactly once, only "
+                "when you are done."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "answer": {
+                        "type": "string",
+                        "description": "The complete final answer to return to the user, verbatim.",
+                    }
+                },
+                "required": ["answer"],
+            },
+        },
+    },
+]
 
 
 ORCHESTRATOR_ADDENDUM = "\n\n".join(
@@ -153,10 +205,10 @@ ORCHESTRATOR_ADDENDUM = "\n\n".join(
             "the concrete sequence of turns — what each turn computes and which sub-LLM call "
             "(if any) it issues — like a condensed trajectory, before you execute them. "
             "Then execute one turn at a time: after each step `print` a small sample of the "
-            'result, verify it looks right, and only flip `answer["ready"] = True` once you '
+            "result, verify it looks right, and only call `finish` once you "
             "have actually printed the candidate answer. If you are running out of turns "
-            "without a confirmed answer, submit your best inference rather than letting the "
-            "rollout terminate unsubmitted."
+            "without a confirmed answer, call `finish` with your best inference rather than "
+            "letting the rollout terminate unsubmitted."
         ),
         (
             "Your own context window is small. Push every long-context operation that would "

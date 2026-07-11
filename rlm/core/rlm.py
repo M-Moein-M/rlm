@@ -25,11 +25,11 @@ from rlm.utils.exceptions import (
     TokenLimitExceededError,
 )
 from rlm.utils.parsing import (
-    find_code_blocks,
     format_iteration,
 )
 from rlm.utils.prompts import (
     RLM_SYSTEM_PROMPT,
+    RLM_TOOLS,
     QueryMetadata,
     build_rlm_system_prompt,
     build_user_prompt,
@@ -408,15 +408,10 @@ class RLM:
                     # Check error/budget/token limits after each iteration
                     self._check_iteration_limits(iteration, i, lm_handler)
 
-                    # The REPL signals completion by populating
-                    # ``answer["content"]`` and setting ``answer["ready"] = True``.
-                    # Each environment surfaces that on ``REPLResult.final_answer``.
-                    final_answer = None
-                    for block in iteration.code_blocks:
-                        if getattr(block.result, "final_answer", None) is not None:
-                            final_answer = block.result.final_answer
-                            break
-                    iteration.final_answer = final_answer
+                    # Completion is signaled by the model calling the ``finish``
+                    # tool; ``_completion_turn`` surfaces that as
+                    # ``iteration.final_answer``.
+                    final_answer = iteration.final_answer
 
                     # Store as best partial answer (most recent response with content)
                     if iteration.response and iteration.response.strip():
@@ -652,20 +647,54 @@ class RLM:
         and code execution + tool execution.
         """
         iter_start = time.perf_counter()
-        response = lm_handler.completion(prompt)
-        code_block_strs = find_code_blocks(response)
-        code_blocks = []
+        turn = lm_handler.completion_with_tools(prompt, RLM_TOOLS)
 
-        for code_block_str in code_block_strs:
-            code_result: REPLResult = environment.execute_code(code_block_str)
-            code_blocks.append(CodeBlock(code=code_block_str, result=code_result))
+        code_blocks = []
+        final_answer: str | None = None
+        invalid_tool_results: dict[str, str] = {}
+        for tool_call in turn.tool_calls:
+            if tool_call.name == "repl":
+                code = tool_call.arguments.get("code", "")
+                code_result: REPLResult = environment.execute_code(code)
+                code_blocks.append(
+                    CodeBlock(code=code, result=code_result, tool_call_id=tool_call.id)
+                )
+            elif tool_call.name == "finish":
+                ans = tool_call.arguments.get("answer", "")
+                if ans is None:
+                    ans = ""
+                elif not isinstance(ans, str):
+                    ans = str(ans)
+                # Some models call ``finish`` but write the answer as free text
+                # instead of in the ``answer`` arg; fall back to that content.
+                if not ans.strip() and turn.content and turn.content.strip():
+                    ans = turn.content
+                if ans.strip():
+                    final_answer = ans
+                    # ``finish`` terminates the task; stop processing this turn so we
+                    # don't run any tool calls the model tacked on after it.
+                    break
+                # Empty finish: reject and ask the model to resubmit. Do NOT
+                # terminate on an empty answer (that would silently return "").
+                invalid_tool_results[tool_call.id] = (
+                    "Error: `finish` was called with an empty 'answer'. Call `finish` "
+                    "again with the complete final answer text in the 'answer' argument."
+                )
+            else:
+                invalid_tool_results[tool_call.id] = (
+                    f"Error: tool '{tool_call.name}' is not available. "
+                    "Use only `repl` and `finish`."
+                )
 
         iteration_time = time.perf_counter() - iter_start
         return RLMIteration(
             prompt=prompt,
-            response=response,
+            response=turn.content or "",
             code_blocks=code_blocks,
+            tool_calls=turn.tool_calls,
+            final_answer=final_answer,
             iteration_time=iteration_time,
+            invalid_tool_results=invalid_tool_results or None,
         )
 
     def _default_answer(self, message_history: list[dict[str, Any]], lm_handler: LMHandler) -> str:
