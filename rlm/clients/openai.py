@@ -1,3 +1,4 @@
+import json
 import os
 from collections import defaultdict
 from typing import Any
@@ -6,7 +7,7 @@ import openai
 from dotenv import load_dotenv
 
 from rlm.clients.base_lm import BaseLM
-from rlm.core.types import ModelUsageSummary, UsageSummary
+from rlm.core.types import LMToolTurn, ModelUsageSummary, ToolCall, UsageSummary
 
 load_dotenv()
 
@@ -40,6 +41,22 @@ def _merge_extra_body(
     if user:
         merged.update(user)
     return merged
+
+
+def _parse_tool_arguments(raw: str) -> dict:
+    """Parse a tool call's ``arguments`` JSON leniently.
+
+    Models routinely emit ``code``/string arguments containing literal newlines
+    or other control characters, which strict JSON rejects (``Invalid control
+    character``); retrying with ``strict=False`` recovers those. Returns ``{}``
+    if the string is unrecoverable."""
+    for kwargs in ({}, {"strict": False}):
+        try:
+            val = json.loads(raw, **kwargs)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        return val if isinstance(val, dict) else {}
+    return {}
 
 
 class OpenAIClient(BaseLM):
@@ -144,6 +161,52 @@ class OpenAIClient(BaseLM):
         )
         self._track_cost(response, model)
         return response.choices[0].message.content
+
+    def completion_with_tools(
+        self,
+        prompt: str | list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        model: str | None = None,
+    ) -> LMToolTurn:
+        """Tool-enabled completion. Sends ``tools`` with ``tool_choice="auto"``
+        and returns the model turn (content + parsed tool calls) instead of a
+        bare string. Used for the RLM orchestrator turn; leaf ``llm_query``
+        sub-calls still go through the plain ``completion`` (no tools)."""
+        if isinstance(prompt, str):
+            messages = [{"role": "user", "content": prompt}]
+        elif isinstance(prompt, list) and all(isinstance(item, dict) for item in prompt):
+            messages = prompt
+        else:
+            raise ValueError(f"Invalid prompt type: {type(prompt)}")
+
+        model = model or self.model_name
+        if not model:
+            raise ValueError("Model name is required for OpenAI client.")
+
+        extra_body: dict[str, Any] = {}
+        if self.client.base_url == DEFAULT_PRIME_INTELLECT_BASE_URL:
+            extra_body["usage"] = {"include": True}
+        extra_body = _merge_extra_body(extra_body, self.sampling_args)
+
+        response = self.client.chat.completions.create(
+            model=model,
+            messages=messages,
+            tools=tools,
+            tool_choice="auto",
+            extra_body=extra_body,
+            **_normalize_sampling_args(self.sampling_args),
+        )
+        self._track_cost(response, model)
+
+        message = response.choices[0].message
+        tool_calls: list[ToolCall] = []
+        for tc in message.tool_calls or []:
+            raw = tc.function.arguments or "{}"
+            args = _parse_tool_arguments(raw)
+            tool_calls.append(
+                ToolCall(id=tc.id, name=tc.function.name, arguments=args, raw_arguments=raw)
+            )
+        return LMToolTurn(content=message.content, tool_calls=tool_calls)
 
     def _track_cost(self, response: openai.ChatCompletion, model: str):
         self.model_call_counts[model] += 1

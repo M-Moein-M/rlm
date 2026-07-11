@@ -32,6 +32,16 @@ class BaseLM(ABC):
     def completion(self, prompt: str | dict[str, Any]) -> str:
         raise NotImplementedError
 
+    def completion_with_tools(
+        self, prompt: str | list[dict[str, Any]], tools: list[dict[str, Any]]
+    ):
+        """Tool-enabled completion: send ``tools`` and return an ``LMToolTurn``
+        (content + structured tool_calls). Only backends that support the
+        OpenAI tool-call API implement this; others raise."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support tool-call transport."
+        )
+
     @abstractmethod
     async def acompletion(self, prompt: str | dict[str, Any]) -> str:
         raise NotImplementedError

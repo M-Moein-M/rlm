@@ -226,6 +226,13 @@ class LMHandler:
         """Direct completion call (for main process use)."""
         return self.get_client(model).completion(prompt)
 
+    def completion_with_tools(self, prompt, tools, model: str | None = None):
+        """Direct tool-enabled completion (orchestrator turn, main process).
+
+        Returns an ``LMToolTurn``. Leaf sub-calls (llm_query/rlm_query) keep
+        using ``completion`` with no tools, so the socket path is unchanged."""
+        return self.get_client(model).completion_with_tools(prompt, tools)
+
     def __enter__(self):
         self.start()
         return self

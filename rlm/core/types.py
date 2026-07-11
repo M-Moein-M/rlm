@@ -197,12 +197,47 @@ class REPLResult:
 
 
 @dataclass
+class ToolCall:
+    """A single tool call emitted by the model on the wire.
+
+    ``arguments`` is the parsed JSON object; ``raw_arguments`` keeps the
+    original JSON string so the call can be replayed verbatim into message
+    history (round-trips byte-for-byte).
+    """
+
+    id: str
+    name: str
+    arguments: dict
+    raw_arguments: str = ""
+
+    def to_dict(self):
+        return {"id": self.id, "name": self.name, "arguments": self.arguments}
+
+
+@dataclass
+class LMToolTurn:
+    """A model turn from a tool-enabled completion: free-text ``content``
+    (may be ``None`` when the model only emitted tool calls) plus the list of
+    structured ``tool_calls``."""
+
+    content: str | None
+    tool_calls: list[ToolCall]
+
+
+@dataclass
 class CodeBlock:
     code: str
     result: REPLResult
+    # The id of the ``repl`` tool call this block came from (tool-call
+    # transport). ``None`` for legacy ```repl```-fence parsing.
+    tool_call_id: str | None = None
 
     def to_dict(self):
-        return {"code": self.code, "result": self.result.to_dict()}
+        return {
+            "code": self.code,
+            "result": self.result.to_dict(),
+            "tool_call_id": self.tool_call_id,
+        }
 
 
 @dataclass
@@ -212,6 +247,12 @@ class RLMIteration:
     code_blocks: list[CodeBlock]
     final_answer: str | None = None
     iteration_time: float | None = None
+    # Structured tool calls the model made this turn (tool-call transport).
+    tool_calls: list[ToolCall] | None = None
+    # Tool calls that were rejected (e.g. ``finish`` with an empty answer, or an
+    # unknown tool): maps tool_call_id -> error message fed back to the model so
+    # the next turn's history stays wire-valid and the model can correct.
+    invalid_tool_results: dict[str, str] | None = None
 
     def to_dict(self):
         return {
@@ -220,6 +261,8 @@ class RLMIteration:
             "code_blocks": [code_block.to_dict() for code_block in self.code_blocks],
             "final_answer": self.final_answer,
             "iteration_time": self.iteration_time,
+            "tool_calls": [tc.to_dict() for tc in self.tool_calls] if self.tool_calls else None,
+            "invalid_tool_results": self.invalid_tool_results,
         }
 
 
