@@ -111,6 +111,21 @@ class UsageSummary:
         )
 
 
+@dataclass
+class LMCallResult:
+    """One completed LM call: the text, and the usage the provider reported for
+    *that* call. Returned by every client's ``completion``/``acompletion`` so
+    usage is carried out with its own response instead of being read back from
+    client state afterwards, which mis-attributed concurrent batched calls."""
+
+    content: str
+    usage: ModelUsageSummary
+    # Provider-side reasoning text, when the backend exposes it and
+    # ``RLM_LOG_REASONING`` is set. Its tokens are already counted in
+    # ``usage.total_output_tokens`` either way.
+    reasoning: str | None = None
+
+
 ########################################################
 ########   Types for REPL and RLM Iterations   #########
 ########################################################
@@ -129,6 +144,7 @@ class RLMChatCompletion:
     error: str | None = (
         None  # Set when this single call failed (e.g. in a batch); response is empty.
     )
+    reasoning: str | None = None  # Only populated when RLM_LOG_REASONING is set.
 
     def to_dict(self):
         out = {
@@ -142,6 +158,8 @@ class RLMChatCompletion:
             out["metadata"] = self.metadata
         if self.error is not None:
             out["error"] = self.error
+        if self.reasoning is not None:
+            out["reasoning"] = self.reasoning
         return out
 
     @classmethod
@@ -154,6 +172,7 @@ class RLMChatCompletion:
             execution_time=data.get("execution_time"),
             metadata=data.get("metadata"),
             error=data.get("error"),
+            reasoning=data.get("reasoning"),
         )
 
 
@@ -222,6 +241,10 @@ class LMToolTurn:
 
     content: str | None
     tool_calls: list[ToolCall]
+    # Usage the provider reported for this turn's call. ``None`` only if a
+    # backend cannot report it.
+    usage: ModelUsageSummary | None = None
+    reasoning: str | None = None
 
 
 @dataclass
@@ -253,6 +276,10 @@ class RLMIteration:
     # unknown tool): maps tool_call_id -> error message fed back to the model so
     # the next turn's history stays wire-valid and the model can correct.
     invalid_tool_results: dict[str, str] | None = None
+    # Usage for the parent turn's own completion, so parent output tokens are a
+    # recorded field rather than the manifest total minus the sub-calls.
+    usage: ModelUsageSummary | None = None
+    reasoning: str | None = None
 
     def to_dict(self):
         return {
@@ -263,6 +290,8 @@ class RLMIteration:
             "iteration_time": self.iteration_time,
             "tool_calls": [tc.to_dict() for tc in self.tool_calls] if self.tool_calls else None,
             "invalid_tool_results": self.invalid_tool_results,
+            "usage": self.usage.to_dict() if self.usage else None,
+            "reasoning": self.reasoning,
         }
 
 

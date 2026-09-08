@@ -6,7 +6,7 @@ Run with: python -m examples.daytona_repl_example
 
 from rlm.clients.base_lm import BaseLM
 from rlm.core.lm_handler import LMHandler
-from rlm.core.types import ModelUsageSummary, UsageSummary
+from rlm.core.types import LMCallResult, ModelUsageSummary, UsageSummary
 from rlm.environments.daytona_repl import DaytonaREPL
 
 
@@ -17,7 +17,12 @@ class MockLM(BaseLM):
         super().__init__(model_name="mock-model")
 
     def completion(self, prompt):
-        return f"Mock response to: {prompt[:50]}"
+        return LMCallResult(
+            content=f"Mock response to: {prompt[:50]}",
+            usage=ModelUsageSummary(
+                total_calls=1, total_input_tokens=10, total_output_tokens=10
+            ),
+        )
 
     async def acompletion(self, prompt):
         return self.completion(prompt)
@@ -30,9 +35,6 @@ class MockLM(BaseLM):
                 )
             }
         )
-
-    def get_last_usage(self):
-        return self.get_usage_summary()
 
 
 def main():

@@ -4,7 +4,7 @@ from typing import Any
 import anthropic
 
 from rlm.clients.base_lm import BaseLM
-from rlm.core.types import ModelUsageSummary, UsageSummary
+from rlm.core.types import LMCallResult, ModelUsageSummary, UsageSummary
 
 
 class AnthropicClient(BaseLM):
@@ -31,7 +31,9 @@ class AnthropicClient(BaseLM):
         self.model_output_tokens: dict[str, int] = defaultdict(int)
         self.model_total_tokens: dict[str, int] = defaultdict(int)
 
-    def completion(self, prompt: str | list[dict[str, Any]], model: str | None = None) -> str:
+    def completion(
+        self, prompt: str | list[dict[str, Any]], model: str | None = None
+    ) -> LMCallResult:
         messages, system = self._prepare_messages(prompt)
 
         model = model or self.model_name
@@ -43,12 +45,12 @@ class AnthropicClient(BaseLM):
             kwargs["system"] = system
 
         response = self.client.messages.create(**kwargs)
-        self._track_cost(response, model)
-        return response.content[0].text
+        usage = self._track_cost(response, model)
+        return LMCallResult(content=response.content[0].text, usage=usage)
 
     async def acompletion(
         self, prompt: str | list[dict[str, Any]], model: str | None = None
-    ) -> str:
+    ) -> LMCallResult:
         messages, system = self._prepare_messages(prompt)
 
         model = model or self.model_name
@@ -60,8 +62,8 @@ class AnthropicClient(BaseLM):
             kwargs["system"] = system
 
         response = await self.async_client.messages.create(**kwargs)
-        self._track_cost(response, model)
-        return response.content[0].text
+        usage = self._track_cost(response, model)
+        return LMCallResult(content=response.content[0].text, usage=usage)
 
     def _prepare_messages(
         self, prompt: str | list[dict[str, Any]]
@@ -84,15 +86,22 @@ class AnthropicClient(BaseLM):
 
         return messages, system
 
-    def _track_cost(self, response: anthropic.types.Message, model: str):
+    def _track_cost(
+        self, response: anthropic.types.Message, model: str
+    ) -> ModelUsageSummary:
+        """Accumulate per-model totals and return this call's own usage, so the
+        caller carries it out with its response instead of reading it back off
+        shared client state (which mis-attributed concurrent batched calls)."""
         self.model_call_counts[model] += 1
         self.model_input_tokens[model] += response.usage.input_tokens
         self.model_output_tokens[model] += response.usage.output_tokens
         self.model_total_tokens[model] += response.usage.input_tokens + response.usage.output_tokens
 
-        # Track last call for handler to read
-        self.last_prompt_tokens = response.usage.input_tokens
-        self.last_completion_tokens = response.usage.output_tokens
+        return ModelUsageSummary(
+            total_calls=1,
+            total_input_tokens=response.usage.input_tokens,
+            total_output_tokens=response.usage.output_tokens,
+        )
 
     def get_usage_summary(self) -> UsageSummary:
         model_summaries = {}
@@ -103,10 +112,3 @@ class AnthropicClient(BaseLM):
                 total_output_tokens=self.model_output_tokens[model],
             )
         return UsageSummary(model_usage_summaries=model_summaries)
-
-    def get_last_usage(self) -> ModelUsageSummary:
-        return ModelUsageSummary(
-            total_calls=1,
-            total_input_tokens=self.last_prompt_tokens,
-            total_output_tokens=self.last_completion_tokens,
-        )

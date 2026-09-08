@@ -155,6 +155,28 @@ class TestRLMIteration:
         assert d["response"] == "r"
         assert len(d["code_blocks"]) == 1
         assert d["iteration_time"] == 1.5
+        assert d["usage"] is None
+        assert d["reasoning"] is None
+
+    def test_to_dict_with_turn_usage(self):
+        """The parent turn's own usage is a recorded field, so parent output is
+        readable without subtracting sub-calls from the manifest total."""
+        iteration = RLMIteration(
+            prompt="p",
+            response="r",
+            code_blocks=[],
+            usage=ModelUsageSummary(
+                total_calls=1, total_input_tokens=120, total_output_tokens=44
+            ),
+            reasoning="thought",
+        )
+        d = iteration.to_dict()
+        assert d["usage"] == {
+            "total_calls": 1,
+            "total_input_tokens": 120,
+            "total_output_tokens": 44,
+        }
+        assert d["reasoning"] == "thought"
 
 
 class TestRLMChatCompletion:
@@ -188,6 +210,51 @@ class TestRLMChatCompletion:
         assert d["metadata"] == trajectory
         c2 = RLMChatCompletion.from_dict(d)
         assert c2.metadata == trajectory
+
+    def test_reasoning_omitted_when_unset(self):
+        c = RLMChatCompletion(
+            root_model="gpt-4",
+            prompt="hi",
+            response="hello",
+            usage_summary=UsageSummary(model_usage_summaries={}),
+            execution_time=1.0,
+        )
+        assert c.reasoning is None
+        assert "reasoning" not in c.to_dict()
+
+    def test_reasoning_roundtrip(self):
+        c = RLMChatCompletion(
+            root_model="gpt-4",
+            prompt="hi",
+            response="hello",
+            usage_summary=UsageSummary(model_usage_summaries={}),
+            execution_time=1.0,
+            reasoning="let me think",
+        )
+        d = c.to_dict()
+        assert d["reasoning"] == "let me think"
+        assert RLMChatCompletion.from_dict(d).reasoning == "let me think"
+
+    def test_from_dict_on_pre_patch_trace(self):
+        """A trace written before ``reasoning`` existed still parses."""
+        pre_patch = {
+            "root_model": "gpt-4",
+            "prompt": "hi",
+            "response": "hello",
+            "usage_summary": {
+                "model_usage_summaries": {
+                    "gpt-4": {
+                        "total_calls": 1,
+                        "total_input_tokens": 10,
+                        "total_output_tokens": 5,
+                    }
+                }
+            },
+            "execution_time": 1.0,
+        }
+        c = RLMChatCompletion.from_dict(pre_patch)
+        assert c.reasoning is None
+        assert c.usage_summary.total_output_tokens == 5
 
 
 class TestQueryMetadata:

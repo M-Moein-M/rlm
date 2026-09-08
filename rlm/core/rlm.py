@@ -617,7 +617,7 @@ class RLM:
                 ),
             }
         ]
-        summary = lm_handler.completion(summary_prompt)
+        summary = lm_handler.completion(summary_prompt).content
         if hasattr(environment, "append_compaction_entry"):
             environment.append_compaction_entry({"type": "summary", "content": summary})
         # Keep system + initial assistant (metadata), then summary + continue
@@ -695,6 +695,8 @@ class RLM:
             final_answer=final_answer,
             iteration_time=iteration_time,
             invalid_tool_results=invalid_tool_results or None,
+            usage=turn.usage,
+            reasoning=turn.reasoning,
         )
 
     def _default_answer(self, message_history: list[dict[str, Any]], lm_handler: LMHandler) -> str:
@@ -708,7 +710,8 @@ class RLM:
                 "content": "Please provide a final answer to the user's question based on the information provided.",
             }
         ]
-        response = lm_handler.completion(current_prompt)
+        result = lm_handler.completion(current_prompt)
+        response = result.content
 
         if self.logger:
             self.logger.log(
@@ -717,6 +720,8 @@ class RLM:
                     response=response,
                     final_answer=response,
                     code_blocks=[],
+                    usage=result.usage,
+                    reasoning=result.reasoning,
                 )
             )
 
@@ -727,8 +732,7 @@ class RLM:
         Fallback behavior if the RLM is actually at max depth, and should be treated as an LM.
         """
         client: BaseLM = get_client(self.backend, self.backend_kwargs)
-        response = client.completion(message)
-        return response
+        return client.completion(message).content
 
     def _subcall(self, prompt: str, model: str | None = None) -> RLMChatCompletion:
         """
@@ -767,16 +771,16 @@ class RLM:
             root_model = model or client.model_name
             start_time = time.perf_counter()
             try:
-                response = client.completion(prompt)
+                result = client.completion(prompt)
                 end_time = time.perf_counter()
-                model_usage = client.get_last_usage()
-                usage_summary = UsageSummary(model_usage_summaries={root_model: model_usage})
+                usage_summary = UsageSummary(model_usage_summaries={root_model: result.usage})
                 return RLMChatCompletion(
                     root_model=root_model,
                     prompt=prompt,
-                    response=response,
+                    response=result.content,
                     usage_summary=usage_summary,
                     execution_time=end_time - start_time,
+                    reasoning=result.reasoning,
                 )
             except Exception as e:
                 end_time = time.perf_counter()

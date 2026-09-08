@@ -10,7 +10,7 @@ The default image (python:3.11-slim) will be pulled automatically.
 
 from rlm.clients.base_lm import BaseLM
 from rlm.core.lm_handler import LMHandler
-from rlm.core.types import ModelUsageSummary, UsageSummary
+from rlm.core.types import LMCallResult, ModelUsageSummary, UsageSummary
 from rlm.environments.docker_repl import DockerREPL
 
 
@@ -19,16 +19,16 @@ class MockLM(BaseLM):
         super().__init__(model_name="mock")
 
     def completion(self, prompt):
-        return f"Mock: {str(prompt)[:50]}"
+        return LMCallResult(
+            content=f"Mock: {str(prompt)[:50]}",
+            usage=ModelUsageSummary(1, 10, 10),
+        )
 
     async def acompletion(self, prompt):
         return self.completion(prompt)
 
     def get_usage_summary(self):
         return UsageSummary({"mock": ModelUsageSummary(1, 10, 10)})
-
-    def get_last_usage(self):
-        return self.get_usage_summary()
 
 
 def main():
