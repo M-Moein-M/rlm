@@ -22,6 +22,16 @@ def find_code_blocks(text: str) -> list[str]:
     return results
 
 
+# gpt-oss (harmony) can leak its control tokens into message content when it degenerates. Its chat template
+# rejects any history message holding them (HTTP 400), which killed whole questions (sweep_p1 X4, 2026-11-17).
+# Other models' special tokens are not in this list, so their history is unchanged.
+_HARMONY_TOKENS = re.compile(r"<\|(?:start|end|message|channel|constrain|return|call)\|>")
+
+
+def _strip_harmony(text):
+    return _HARMONY_TOKENS.sub(" ", text) if isinstance(text, str) else text
+
+
 def format_iteration(
     iteration: RLMIteration, max_character_length: int = 20000
 ) -> list[dict[str, str]]:
@@ -50,7 +60,7 @@ def format_iteration(
         (just the assistant) when no code was run, or length 2 (assistant
         + one combined user reply) otherwise.
     """
-    messages = [{"role": "assistant", "content": iteration.response}]
+    messages = [{"role": "assistant", "content": _strip_harmony(iteration.response)}]
 
     parts = []
     multi = len(iteration.code_blocks) > 1
