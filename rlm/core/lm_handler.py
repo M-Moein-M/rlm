@@ -11,7 +11,12 @@ from threading import Thread
 
 from rlm.clients.base_lm import BaseLM
 from rlm.core.comms_utils import LMRequest, LMResponse, socket_recv, socket_send
-from rlm.core.types import RLMChatCompletion, UsageSummary
+from rlm.core.types import (
+    LMCallResult,
+    ModelUsageSummary,
+    RLMChatCompletion,
+    UsageSummary,
+)
 
 
 class LMRequestHandler(StreamRequestHandler):
@@ -63,19 +68,19 @@ class LMRequestHandler(StreamRequestHandler):
         client = handler.get_client(request.model, request.depth)
 
         start_time = time.perf_counter()
-        content = client.completion(request.prompt)
+        result = client.completion(request.prompt)
         end_time = time.perf_counter()
 
-        model_usage = client.get_last_usage()
         root_model = request.model or client.model_name
-        usage_summary = UsageSummary(model_usage_summaries={root_model: model_usage})
+        usage_summary = UsageSummary(model_usage_summaries={root_model: result.usage})
         return LMResponse.success_response(
             chat_completion=RLMChatCompletion(
                 root_model=root_model,
                 prompt=request.prompt,
-                response=content,
+                response=result.content,
                 usage_summary=usage_summary,
                 execution_time=end_time - start_time,
+                reasoning=result.reasoning,
             )
         )
 
@@ -87,7 +92,7 @@ class LMRequestHandler(StreamRequestHandler):
 
         sem = asyncio.Semaphore(handler.batch_max_concurrent)
 
-        async def run_one(prompt: str):
+        async def run_one(prompt: str) -> LMCallResult:
             async with sem:
                 return await client.acompletion(prompt)
 
@@ -101,13 +106,11 @@ class LMRequestHandler(StreamRequestHandler):
         end_time = time.perf_counter()
 
         total_time = end_time - start_time
-        model_usage = client.get_last_usage()
         root_model = request.model or client.model_name
-        usage_summary = UsageSummary(model_usage_summaries={root_model: model_usage})
 
         chat_completions = []
-        for prompt, content in zip(request.prompts, results, strict=True):
-            if isinstance(content, BaseException):
+        for prompt, result in zip(request.prompts, results, strict=True):
+            if isinstance(result, BaseException):
                 # Per-prompt failure: this slot returns an error; other prompts
                 # still succeed. The error message is carried back to the caller.
                 chat_completions.append(
@@ -117,18 +120,24 @@ class LMRequestHandler(StreamRequestHandler):
                         response="",
                         usage_summary=UsageSummary(model_usage_summaries={}),
                         execution_time=0.0,
-                        error=f"llm() call failed - {content}",
+                        error=f"llm() call failed - {result}",
                     )
                 )
             else:
+                # Each completion carries the usage of its own call. Reading it
+                # back off the client after the gather would give every prompt
+                # in the batch whichever call happened to finish last.
                 chat_completions.append(
                     RLMChatCompletion(
                         root_model=root_model,
                         prompt=prompt,
-                        response=content,
-                        usage_summary=usage_summary,
+                        response=result.content,
+                        usage_summary=UsageSummary(
+                            model_usage_summaries={root_model: result.usage}
+                        ),
                         execution_time=total_time
                         / len(request.prompts),  # approximate per-prompt time
+                        reasoning=result.reasoning,
                     )
                 )
 
@@ -222,7 +231,7 @@ class LMHandler:
             self._server = None
             self._thread = None
 
-    def completion(self, prompt: str, model: str | None = None) -> str:
+    def completion(self, prompt: str, model: str | None = None) -> LMCallResult:
         """Direct completion call (for main process use)."""
         return self.get_client(model).completion(prompt)
 
@@ -235,17 +244,41 @@ class LMHandler:
         return False
 
     def get_usage_summary(self) -> UsageSummary:
-        """Get the usage summary for all clients, merged into a single dict."""
-        merged = {}
+        """Get the usage summary for all clients, merged into a single dict.
+
+        Clients are keyed by model name, and two clients can serve the same
+        model -- ``sub_sampling_args`` mirrors the root backend so depth=1 gets
+        its own client with its own sampling args (rlm/core/rlm.py:128). A dict
+        update would then let the depth=1 totals replace the root's instead of
+        adding to them, silently undercounting every token the root spent, so
+        colliding keys are summed.
+        """
+        merged: dict[str, ModelUsageSummary] = {}
+
+        def add(summary: UsageSummary) -> None:
+            for model, usage in summary.model_usage_summaries.items():
+                prev = merged.get(model)
+                if prev is None:
+                    merged[model] = usage
+                    continue
+                costs = [c for c in (prev.total_cost, usage.total_cost) if c is not None]
+                merged[model] = ModelUsageSummary(
+                    total_calls=prev.total_calls + usage.total_calls,
+                    total_input_tokens=prev.total_input_tokens + usage.total_input_tokens,
+                    total_output_tokens=prev.total_output_tokens + usage.total_output_tokens,
+                    total_cost=sum(costs) if costs else None,
+                )
+
         # Include default client
-        default_summary = self.default_client.get_usage_summary()
-        merged.update(default_summary.model_usage_summaries)
+        add(self.default_client.get_usage_summary())
         # Include other backend client if it exists
         if self.other_backend_client is not None:
-            other_summary = self.other_backend_client.get_usage_summary()
-            merged.update(other_summary.model_usage_summaries)
-        # Include all registered clients
+            add(self.other_backend_client.get_usage_summary())
+        # Include all registered clients, skipping the ones already counted --
+        # register_client re-registers other_backend_client by model name.
+        counted = {id(self.default_client), id(self.other_backend_client)}
         for client in self.clients.values():
-            client_summary = client.get_usage_summary()
-            merged.update(client_summary.model_usage_summaries)
+            if id(client) in counted:
+                continue
+            add(client.get_usage_summary())
         return UsageSummary(model_usage_summaries=merged)

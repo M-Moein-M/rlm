@@ -6,7 +6,11 @@ import openai
 from dotenv import load_dotenv
 
 from rlm.clients.base_lm import BaseLM
-from rlm.core.types import ModelUsageSummary, UsageSummary
+from rlm.core.types import (
+    LMCallResult,
+    ModelUsageSummary,
+    UsageSummary,
+)
 
 load_dotenv()
 
@@ -29,6 +33,15 @@ def _normalize_sampling_args(sampling_args: dict[str, Any]) -> dict[str, Any]:
         args["max_completion_tokens"] = args.pop("max_tokens")
     args.pop("extra_body", None)
     return {k: v for k, v in args.items() if v is not None}
+
+
+def _reasoning_text(message: Any) -> str | None:
+    """Provider-side reasoning text, when the backend exposes it and
+    ``RLM_LOG_REASONING`` is set. Off by default: its tokens are already in
+    ``usage.completion_tokens``, so accounting never needs the text."""
+    if os.getenv("RLM_LOG_REASONING") != "1":
+        return None
+    return getattr(message, "reasoning_content", None) or getattr(message, "reasoning", None)
 
 
 def _merge_extra_body(
@@ -91,7 +104,9 @@ class OpenAIClient(BaseLM):
         self.model_total_tokens: dict[str, int] = defaultdict(int)
         self.model_costs: dict[str, float] = defaultdict(float)  # Cost in USD
 
-    def completion(self, prompt: str | list[dict[str, Any]], model: str | None = None) -> str:
+    def completion(
+        self, prompt: str | list[dict[str, Any]], model: str | None = None
+    ) -> LMCallResult:
         if isinstance(prompt, str):
             messages = [{"role": "user", "content": prompt}]
         elif isinstance(prompt, list) and all(isinstance(item, dict) for item in prompt):
@@ -114,12 +129,15 @@ class OpenAIClient(BaseLM):
             extra_body=extra_body,
             **_normalize_sampling_args(self.sampling_args),
         )
-        self._track_cost(response, model)
-        return response.choices[0].message.content
+        usage = self._track_cost(response, model)
+        message = response.choices[0].message
+        return LMCallResult(
+            content=message.content, usage=usage, reasoning=_reasoning_text(message)
+        )
 
     async def acompletion(
         self, prompt: str | list[dict[str, Any]], model: str | None = None
-    ) -> str:
+    ) -> LMCallResult:
         if isinstance(prompt, str):
             messages = [{"role": "user", "content": prompt}]
         elif isinstance(prompt, list) and all(isinstance(item, dict) for item in prompt):
@@ -142,10 +160,16 @@ class OpenAIClient(BaseLM):
             extra_body=extra_body,
             **_normalize_sampling_args(self.sampling_args),
         )
-        self._track_cost(response, model)
-        return response.choices[0].message.content
+        usage = self._track_cost(response, model)
+        message = response.choices[0].message
+        return LMCallResult(
+            content=message.content, usage=usage, reasoning=_reasoning_text(message)
+        )
 
-    def _track_cost(self, response: openai.ChatCompletion, model: str):
+    def _track_cost(self, response: openai.ChatCompletion, model: str) -> ModelUsageSummary:
+        """Accumulate per-model totals and return this call's own usage, so the
+        caller carries it out with its response instead of reading it back off
+        shared client state (which mis-attributed concurrent batched calls)."""
         self.model_call_counts[model] += 1
 
         usage = getattr(response, "usage", None)
@@ -156,13 +180,9 @@ class OpenAIClient(BaseLM):
         self.model_output_tokens[model] += usage.completion_tokens
         self.model_total_tokens[model] += usage.total_tokens
 
-        # Track last call for handler to read
-        self.last_prompt_tokens = usage.prompt_tokens
-        self.last_completion_tokens = usage.completion_tokens
-
         # Extract cost from OpenRouter responses (cost is in USD)
         # OpenRouter returns cost in usage.model_extra for pydantic models
-        self.last_cost: float | None = None
+        call_cost: float | None = None
         cost = None
 
         # Try direct attribute first
@@ -179,8 +199,15 @@ class OpenAIClient(BaseLM):
                 cost = extra["cost_details"]["upstream_inference_cost"]
 
         if cost is not None and cost > 0:
-            self.last_cost = float(cost)
-            self.model_costs[model] += self.last_cost
+            call_cost = float(cost)
+            self.model_costs[model] += call_cost
+
+        return ModelUsageSummary(
+            total_calls=1,
+            total_input_tokens=usage.prompt_tokens,
+            total_output_tokens=usage.completion_tokens,
+            total_cost=call_cost,
+        )
 
     def get_usage_summary(self) -> UsageSummary:
         model_summaries = {}
@@ -193,11 +220,3 @@ class OpenAIClient(BaseLM):
                 total_cost=cost if cost else None,
             )
         return UsageSummary(model_usage_summaries=model_summaries)
-
-    def get_last_usage(self) -> ModelUsageSummary:
-        return ModelUsageSummary(
-            total_calls=1,
-            total_input_tokens=self.last_prompt_tokens,
-            total_output_tokens=self.last_completion_tokens,
-            total_cost=getattr(self, "last_cost", None),
-        )

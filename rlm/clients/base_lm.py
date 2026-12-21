@@ -1,7 +1,7 @@
 from abc import ABC, abstractmethod
 from typing import Any
 
-from rlm.core.types import ModelUsageSummary, UsageSummary
+from rlm.core.types import LMCallResult, UsageSummary
 
 # Default timeout for LM API calls (in seconds)
 DEFAULT_TIMEOUT: float = 300.0
@@ -29,11 +29,12 @@ class BaseLM(ABC):
         self.kwargs = kwargs
 
     @abstractmethod
-    def completion(self, prompt: str | dict[str, Any]) -> str:
+    def completion(self, prompt: str | dict[str, Any]) -> LMCallResult:
+        """Return the content together with the usage this call reported."""
         raise NotImplementedError
 
     @abstractmethod
-    async def acompletion(self, prompt: str | dict[str, Any]) -> str:
+    async def acompletion(self, prompt: str | dict[str, Any]) -> LMCallResult:
         raise NotImplementedError
 
     @abstractmethod
@@ -41,7 +42,3 @@ class BaseLM(ABC):
         """Get cost summary for all model calls."""
         raise NotImplementedError
 
-    @abstractmethod
-    def get_last_usage(self) -> ModelUsageSummary:
-        """Get the last cost summary of the model."""
-        raise NotImplementedError

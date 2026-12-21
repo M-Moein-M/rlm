@@ -12,14 +12,22 @@ from unittest.mock import Mock, patch
 
 import rlm.core.rlm as rlm_module
 from rlm import RLM
-from rlm.core.types import ModelUsageSummary, UsageSummary
+from rlm.core.types import LMCallResult, ModelUsageSummary, UsageSummary
 
 
 def create_mock_lm(responses: list[str], model_name: str = "mock-model") -> Mock:
     """Create a mock LM that returns responses in order."""
     mock = Mock()
     mock.model_name = model_name
-    mock.completion.side_effect = list(responses)
+    mock.completion.side_effect = [
+        LMCallResult(
+            content=r,
+            usage=ModelUsageSummary(
+                total_calls=1, total_input_tokens=100, total_output_tokens=50
+            ),
+        )
+        for r in responses
+    ]
     mock.get_usage_summary.return_value = UsageSummary(
         model_usage_summaries={
             model_name: ModelUsageSummary(
@@ -27,7 +35,6 @@ def create_mock_lm(responses: list[str], model_name: str = "mock-model") -> Mock
             )
         }
     )
-    mock.get_last_usage.return_value = mock.get_usage_summary.return_value
     return mock
 
 

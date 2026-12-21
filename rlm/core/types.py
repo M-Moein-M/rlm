@@ -111,6 +111,21 @@ class UsageSummary:
         )
 
 
+@dataclass
+class LMCallResult:
+    """One completed LM call: the text, and the usage the provider reported for
+    *that* call. Returned by every client's ``completion``/``acompletion`` so
+    usage is carried out with its own response instead of being read back from
+    client state afterwards, which mis-attributed concurrent batched calls."""
+
+    content: str
+    usage: ModelUsageSummary
+    # Provider-side reasoning text, when the backend exposes it and
+    # ``RLM_LOG_REASONING`` is set. Its tokens are already counted in
+    # ``usage.total_output_tokens`` either way.
+    reasoning: str | None = None
+
+
 ########################################################
 ########   Types for REPL and RLM Iterations   #########
 ########################################################
@@ -129,6 +144,7 @@ class RLMChatCompletion:
     error: str | None = (
         None  # Set when this single call failed (e.g. in a batch); response is empty.
     )
+    reasoning: str | None = None  # Only populated when RLM_LOG_REASONING is set.
 
     def to_dict(self):
         out = {
@@ -142,6 +158,8 @@ class RLMChatCompletion:
             out["metadata"] = self.metadata
         if self.error is not None:
             out["error"] = self.error
+        if self.reasoning is not None:
+            out["reasoning"] = self.reasoning
         return out
 
     @classmethod
@@ -154,6 +172,7 @@ class RLMChatCompletion:
             execution_time=data.get("execution_time"),
             metadata=data.get("metadata"),
             error=data.get("error"),
+            reasoning=data.get("reasoning"),
         )
 
 
@@ -212,6 +231,10 @@ class RLMIteration:
     code_blocks: list[CodeBlock]
     final_answer: str | None = None
     iteration_time: float | None = None
+    # Usage for the parent turn's own completion, so parent output tokens are a
+    # recorded field rather than the manifest total minus the sub-calls.
+    usage: ModelUsageSummary | None = None
+    reasoning: str | None = None
 
     def to_dict(self):
         return {
@@ -220,6 +243,8 @@ class RLMIteration:
             "code_blocks": [code_block.to_dict() for code_block in self.code_blocks],
             "final_answer": self.final_answer,
             "iteration_time": self.iteration_time,
+            "usage": self.usage.to_dict() if self.usage else None,
+            "reasoning": self.reasoning,
         }
 
 

@@ -14,19 +14,31 @@ import pytest
 
 import rlm.core.rlm as rlm_module
 from rlm import RLM
-from rlm.core.types import ModelUsageSummary, UsageSummary
+from rlm.core.types import LMCallResult, ModelUsageSummary, UsageSummary
+
+
+def call_results(responses: list[str]) -> list[LMCallResult]:
+    """Wrap response strings the way a client's ``completion`` returns them."""
+    return [
+        LMCallResult(
+            content=r,
+            usage=ModelUsageSummary(
+                total_calls=1, total_input_tokens=100, total_output_tokens=50
+            ),
+        )
+        for r in responses
+    ]
 
 
 def create_mock_lm(responses: list[str]) -> Mock:
     """Create a mock LM that returns responses in order."""
     mock = Mock()
-    mock.completion.side_effect = list(responses)
+    mock.completion.side_effect = call_results(responses)
     mock.get_usage_summary.return_value = UsageSummary(
         model_usage_summaries={
             "mock": ModelUsageSummary(total_calls=1, total_input_tokens=100, total_output_tokens=50)
         }
     )
-    mock.get_last_usage.return_value = mock.get_usage_summary.return_value
     return mock
 
 
@@ -54,7 +66,7 @@ class TestMultiTurnPersistentEnvironment:
                 rlm.completion("First context")
                 first_env = rlm._persistent_env
 
-                mock_lm.completion.side_effect = list(responses)
+                mock_lm.completion.side_effect = call_results(responses)
 
                 rlm.completion("Second context")
                 second_env = rlm._persistent_env
@@ -76,9 +88,9 @@ class TestMultiTurnPersistentEnvironment:
                 persistent=True,
             ) as rlm:
                 rlm.completion("First document")
-                mock_lm.completion.side_effect = list(responses)
+                mock_lm.completion.side_effect = call_results(responses)
                 rlm.completion("Second document")
-                mock_lm.completion.side_effect = list(responses)
+                mock_lm.completion.side_effect = call_results(responses)
                 rlm.completion("Third document")
 
                 env = rlm._persistent_env
@@ -102,9 +114,9 @@ class TestMultiTurnPersistentEnvironment:
                 persistent=True,
             ) as rlm:
                 rlm.completion("Context A")
-                mock_lm.completion.side_effect = list(responses)
+                mock_lm.completion.side_effect = call_results(responses)
                 rlm.completion("Context B")
-                mock_lm.completion.side_effect = list(responses)
+                mock_lm.completion.side_effect = call_results(responses)
                 rlm.completion("Context C")
 
                 env = rlm._persistent_env
@@ -139,7 +151,7 @@ class TestMultiTurnPersistentEnvironment:
                 rlm.completion("Compute 42 * 2")
                 assert rlm._persistent_env.locals.get("computed_value") == 84
 
-                mock_lm.completion.side_effect = list(second_responses)
+                mock_lm.completion.side_effect = call_results(second_responses)
                 rlm.completion("Add 10 to the previous result")
 
                 assert rlm._persistent_env.locals.get("computed_value") == 84
@@ -163,7 +175,7 @@ class TestMultiTurnPromptAwareness:
                 persistent=True,
             ) as rlm:
                 rlm.completion("First")
-                mock_lm.completion.side_effect = list(responses)
+                mock_lm.completion.side_effect = call_results(responses)
                 rlm.completion("Second")
 
                 last_prompt = mock_lm.completion.call_args[0][0]
@@ -186,7 +198,7 @@ class TestMultiTurnPromptAwareness:
                 persistent=True,
             ) as rlm:
                 rlm.completion("First task")
-                mock_lm.completion.side_effect = list(responses)
+                mock_lm.completion.side_effect = call_results(responses)
                 rlm.completion("Second task")
 
                 last_prompt = mock_lm.completion.call_args[0][0]
@@ -218,7 +230,7 @@ class TestMultiTurnCodeExecution:
             ) as rlm:
                 rlm.completion("Document A")
 
-                mock_lm.completion.side_effect = list(second_responses)
+                mock_lm.completion.side_effect = call_results(second_responses)
                 rlm.completion("Document B")
 
                 env = rlm._persistent_env
@@ -244,7 +256,7 @@ class TestMultiTurnCodeExecution:
             ) as rlm:
                 rlm.completion("First query")
 
-                mock_lm.completion.side_effect = list(second_responses)
+                mock_lm.completion.side_effect = call_results(second_responses)
                 rlm.completion("Second query")
 
                 env = rlm._persistent_env
@@ -272,7 +284,7 @@ class TestNonPersistentMode:
             rlm.completion("First")
             assert rlm._persistent_env is None
 
-            mock_lm.completion.side_effect = list(responses)
+            mock_lm.completion.side_effect = call_results(responses)
             rlm.completion("Second")
             assert rlm._persistent_env is None
 
@@ -381,11 +393,11 @@ class TestMultiTurnEndToEnd:
                 result1 = rlm.completion("First document about cats")
                 assert "Summarized" in result1.response
 
-                mock_lm.completion.side_effect = list(turn2_responses)
+                mock_lm.completion.side_effect = call_results(turn2_responses)
                 result2 = rlm.completion("Second document about dogs")
                 assert "Compared" in result2.response
 
-                mock_lm.completion.side_effect = list(turn3_responses)
+                mock_lm.completion.side_effect = call_results(turn3_responses)
                 result3 = rlm.completion("Synthesize everything")
                 assert "synthesized" in result3.response
 

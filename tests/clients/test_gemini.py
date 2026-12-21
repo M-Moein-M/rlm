@@ -7,7 +7,7 @@ import pytest
 from dotenv import load_dotenv
 
 from rlm.clients.gemini import GeminiClient
-from rlm.core.types import ModelUsageSummary, UsageSummary
+from rlm.core.types import LMCallResult, UsageSummary
 
 load_dotenv()
 
@@ -41,8 +41,6 @@ class TestGeminiClientUnit:
             assert client.model_call_counts == {}
             assert client.model_input_tokens == {}
             assert client.model_output_tokens == {}
-            assert client.last_prompt_tokens == 0
-            assert client.last_completion_tokens == 0
 
     def test_get_usage_summary_empty(self):
         """Test usage summary when no calls have been made."""
@@ -52,17 +50,21 @@ class TestGeminiClientUnit:
             assert isinstance(summary, UsageSummary)
             assert summary.model_usage_summaries == {}
 
-    def test_get_last_usage(self):
-        """Test last usage returns correct format."""
+    def test_track_cost_returns_this_calls_usage(self):
+        """The usage returned belongs to the call, not to accumulated totals."""
+        mock_response = MagicMock()
+        mock_response.usage_metadata.prompt_token_count = 100
+        mock_response.usage_metadata.candidates_token_count = 50
+
         with patch("rlm.clients.gemini.genai.Client"):
             client = GeminiClient(api_key="test-key")
-            client.last_prompt_tokens = 100
-            client.last_completion_tokens = 50
-            usage = client.get_last_usage()
-            assert isinstance(usage, ModelUsageSummary)
+            client._track_cost(mock_response, "gemini-2.5-flash")
+            usage = client._track_cost(mock_response, "gemini-2.5-flash")
             assert usage.total_calls == 1
             assert usage.total_input_tokens == 100
             assert usage.total_output_tokens == 50
+            # ... while the running totals cover both calls.
+            assert client.model_input_tokens["gemini-2.5-flash"] == 200
 
     def test_prepare_contents_string(self):
         """Test _prepare_contents with string input."""
@@ -130,7 +132,10 @@ class TestGeminiClientUnit:
             client = GeminiClient(api_key="test-key", model_name="gemini-2.5-flash")
             result = client.completion("Hello")
 
-            assert result == "Hello from Gemini!"
+            assert isinstance(result, LMCallResult)
+            assert result.content == "Hello from Gemini!"
+            assert result.usage.total_input_tokens == 10
+            assert result.usage.total_output_tokens == 5
             assert client.model_call_counts["gemini-2.5-flash"] == 1
             assert client.model_input_tokens["gemini-2.5-flash"] == 10
             assert client.model_output_tokens["gemini-2.5-flash"] == 5

@@ -6,7 +6,7 @@ import openai
 from dotenv import load_dotenv
 
 from rlm.clients.base_lm import BaseLM
-from rlm.core.types import ModelUsageSummary, UsageSummary
+from rlm.core.types import LMCallResult, ModelUsageSummary, UsageSummary
 
 load_dotenv()
 
@@ -71,7 +71,9 @@ class AzureOpenAIClient(BaseLM):
         self.model_output_tokens: dict[str, int] = defaultdict(int)
         self.model_total_tokens: dict[str, int] = defaultdict(int)
 
-    def completion(self, prompt: str | list[dict[str, Any]], model: str | None = None) -> str:
+    def completion(
+        self, prompt: str | list[dict[str, Any]], model: str | None = None
+    ) -> LMCallResult:
         if isinstance(prompt, str):
             messages = [{"role": "user", "content": prompt}]
         elif isinstance(prompt, list) and all(isinstance(item, dict) for item in prompt):
@@ -87,12 +89,12 @@ class AzureOpenAIClient(BaseLM):
             model=model,
             messages=messages,
         )
-        self._track_cost(response, model)
-        return response.choices[0].message.content
+        usage = self._track_cost(response, model)
+        return LMCallResult(content=response.choices[0].message.content, usage=usage)
 
     async def acompletion(
         self, prompt: str | list[dict[str, Any]], model: str | None = None
-    ) -> str:
+    ) -> LMCallResult:
         if isinstance(prompt, str):
             messages = [{"role": "user", "content": prompt}]
         elif isinstance(prompt, list) and all(isinstance(item, dict) for item in prompt):
@@ -108,10 +110,13 @@ class AzureOpenAIClient(BaseLM):
             model=model,
             messages=messages,
         )
-        self._track_cost(response, model)
-        return response.choices[0].message.content
+        usage = self._track_cost(response, model)
+        return LMCallResult(content=response.choices[0].message.content, usage=usage)
 
-    def _track_cost(self, response: openai.ChatCompletion, model: str):
+    def _track_cost(self, response: openai.ChatCompletion, model: str) -> ModelUsageSummary:
+        """Accumulate per-model totals and return this call's own usage, so the
+        caller carries it out with its response instead of reading it back off
+        shared client state (which mis-attributed concurrent batched calls)."""
         self.model_call_counts[model] += 1
 
         usage = getattr(response, "usage", None)
@@ -122,9 +127,11 @@ class AzureOpenAIClient(BaseLM):
         self.model_output_tokens[model] += usage.completion_tokens
         self.model_total_tokens[model] += usage.total_tokens
 
-        # Track last call for handler to read
-        self.last_prompt_tokens = usage.prompt_tokens
-        self.last_completion_tokens = usage.completion_tokens
+        return ModelUsageSummary(
+            total_calls=1,
+            total_input_tokens=usage.prompt_tokens,
+            total_output_tokens=usage.completion_tokens,
+        )
 
     def get_usage_summary(self) -> UsageSummary:
         model_summaries = {}
@@ -135,10 +142,3 @@ class AzureOpenAIClient(BaseLM):
                 total_output_tokens=self.model_output_tokens[model],
             )
         return UsageSummary(model_usage_summaries=model_summaries)
-
-    def get_last_usage(self) -> ModelUsageSummary:
-        return ModelUsageSummary(
-            total_calls=1,
-            total_input_tokens=self.last_prompt_tokens,
-            total_output_tokens=self.last_completion_tokens,
-        )
