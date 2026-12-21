@@ -98,6 +98,38 @@ def _install_capture_dispatch() -> None:
         _dispatch_installed = True
 
 
+# Cells run as threads in one process, so a pure-Python loop in one question's
+# cell holds the GIL and freezes every other question. The task timeout is only
+# checked between iterations, so it never stops such a cell. Stop a cell once its
+# own thread has used RLM_CELL_CPU_LIMIT seconds of CPU (waiting on LLM calls
+# costs no CPU, so long extract cells are not affected). 0 disables.
+CELL_CPU_LIMIT = float(os.environ.get("RLM_CELL_CPU_LIMIT", "300"))
+
+
+class CellCPUTimeout(Exception):
+    pass
+
+
+def _thread_cpu(native_id: int) -> float:
+    with open(f"/proc/self/task/{native_id}/stat") as f:
+        fields = f.read().rsplit(")", 1)[1].split()
+    return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+
+
+def _cpu_watchdog(ident: int, native_id: int, limit: float, done: threading.Event, lock: threading.Lock) -> None:
+    import ctypes
+
+    start = _thread_cpu(native_id)
+    while not done.wait(5):
+        if _thread_cpu(native_id) - start > limit:
+            with lock:
+                if not done.is_set():
+                    ctypes.pythonapi.PyThreadState_SetAsyncExc(
+                        ctypes.c_ulong(ident), ctypes.py_object(CellCPUTimeout)
+                    )
+            return
+
+
 class _AnswerDict(dict):
     """REPL-visible dict where ``answer["ready"] = True`` signals completion.
 
@@ -648,7 +680,18 @@ class LocalREPL(NonIsolatedEnv):
         with self._capture_output() as (stdout_buf, stderr_buf), self._temp_cwd():
             try:
                 combined = {**self.globals, **self.locals}
-                exec(code, combined, combined)
+                done, lock = threading.Event(), threading.Lock()
+                if CELL_CPU_LIMIT > 0:
+                    threading.Thread(
+                        target=_cpu_watchdog,
+                        args=(threading.get_ident(), threading.get_native_id(), CELL_CPU_LIMIT, done, lock),
+                        daemon=True,
+                    ).start()
+                try:
+                    exec(code, combined, combined)
+                finally:
+                    with lock:
+                        done.set()
 
                 # Update locals with new variables
                 for key, value in combined.items():
@@ -660,6 +703,11 @@ class LocalREPL(NonIsolatedEnv):
 
                 stdout = stdout_buf.getvalue()
                 stderr = stderr_buf.getvalue()
+            except CellCPUTimeout:
+                stdout = stdout_buf.getvalue()
+                stderr = stderr_buf.getvalue() + (
+                    f"\nCellCPUTimeout: cell stopped after {CELL_CPU_LIMIT:.0f}s of CPU time"
+                )
             except Exception as e:
                 stdout = stdout_buf.getvalue()
                 stderr = stderr_buf.getvalue() + f"\n{type(e).__name__}: {e}"
